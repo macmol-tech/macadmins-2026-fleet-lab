@@ -1,0 +1,14 @@
+# Example of the tunnel config that scripts/02-cloudflare-tunnel.sh writes to
+# ~/.cloudflared/config.yml. You do not copy or edit this file: the script
+# fills in your hostname, tunnel ID and paths. It is here so you can see what
+# the result looks like before you run anything.
+tunnel: 00000000-0000-0000-0000-000000000000
+credentials-file: /Users/you/.cloudflared/00000000-0000-0000-0000-000000000000.json
+
+ingress:
+  - hostname: fleet.example.com
+    service: https://localhost:1337
+    originRequest:
+      originServerName: localhost
+      caPool: /Users/you/fleet-lab/certs/fleet.crt
+  - service: http_status:404

@@ -1,0 +1,311 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Fleet lab storage. (1) A private S3 bucket where the Fleet server keeps software
+  installers and bootstrap packages. (2) An S3 bucket behind CloudFront where AutoPkg
+  (FleetImporter, GitOps mode) stages packages. One least-privilege IAM user for each.
+  No access keys are created here; scripts 05 and 06 create them on the Mac.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Naming
+        Parameters:
+          - NamePrefix
+      - Label:
+          default: What to create
+        Parameters:
+          - CreateFleetServerBucket
+          - CreateAutopkgStaging
+      - Label:
+          default: CloudFront
+        Parameters:
+          - CloudFrontPriceClass
+    ParameterLabels:
+      NamePrefix:
+        default: Name prefix for buckets and IAM users
+      CreateFleetServerBucket:
+        default: Fleet server installer bucket
+      CreateAutopkgStaging:
+        default: AutoPkg staging bucket and CloudFront distribution
+      CloudFrontPriceClass:
+        default: CloudFront price class
+
+Parameters:
+  NamePrefix:
+    Type: String
+    Default: fleet-lab
+    AllowedPattern: '^[a-z][a-z0-9-]{1,22}[a-z0-9]$'
+    ConstraintDescription: 3 to 24 characters, lowercase letters, digits and hyphens, starting with a letter.
+    Description: Prefix for bucket and IAM user names. The account ID and region are appended to bucket names so they are globally unique.
+  CreateFleetServerBucket:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: The bucket behind FLEET_S3_SOFTWARE_INSTALLERS_BUCKET. Needed for custom packages on a self-hosted Fleet.
+  CreateAutopkgStaging:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: The bucket and CloudFront distribution that FleetImporter needs in GitOps mode. Not needed for direct mode.
+  CloudFrontPriceClass:
+    Type: String
+    Default: PriceClass_100
+    AllowedValues: [PriceClass_100, PriceClass_200, PriceClass_All]
+    Description: PriceClass_100 serves from North America and Europe only, which is the cheapest and enough for a lab in Europe.
+
+Conditions:
+  ServerBucketEnabled: !Equals [!Ref CreateFleetServerBucket, 'true']
+  StagingEnabled: !Equals [!Ref CreateAutopkgStaging, 'true']
+
+Resources:
+  # ------------------------------------------------ Fleet server bucket ---
+  FleetServerBucket:
+    Type: AWS::S3::Bucket
+    Condition: ServerBucketEnabled
+    # Retain: deleting the stack must never delete installers Fleet still points at.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub '${NamePrefix}-installers-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: abort-incomplete-multipart-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - Key: project
+          Value: !Ref NamePrefix
+        - Key: purpose
+          Value: fleet-server-software-installers
+
+  FleetServerBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: ServerBucketEnabled
+    Properties:
+      Bucket: !Ref FleetServerBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyPlainHttp
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt FleetServerBucket.Arn
+              - !Sub '${FleetServerBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  FleetServerUser:
+    Type: AWS::IAM::User
+    Condition: ServerBucketEnabled
+    Properties:
+      UserName: !Sub '${NamePrefix}-fleet-server-${AWS::Region}'
+      Policies:
+        - PolicyName: fleet-software-installers
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # The five actions the Fleet server configuration docs list.
+              - Sid: BucketLevel
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource: !GetAtt FleetServerBucket.Arn
+              - Sid: ObjectLevel
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:ListMultipartUploadParts
+                  # Not in the Fleet docs list. Added so Fleet can cancel a failed
+                  # multipart upload and clean up installers it no longer uses.
+                  - s3:AbortMultipartUpload
+                  - s3:DeleteObject
+                Resource: !Sub '${FleetServerBucket.Arn}/*'
+
+  # --------------------------------------- AutoPkg staging + CloudFront ---
+  AutopkgStagingBucket:
+    Type: AWS::S3::Bucket
+    Condition: StagingEnabled
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub '${NamePrefix}-autopkg-${AWS::AccountId}-${AWS::Region}'
+      # The bucket itself stays private. Only CloudFront can read it (see the bucket policy).
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: abort-incomplete-multipart-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - Key: project
+          Value: !Ref NamePrefix
+        - Key: purpose
+          Value: autopkg-gitops-staging
+
+  AutopkgOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Condition: StagingEnabled
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${NamePrefix}-autopkg-${AWS::Region}'
+        Description: Lets the CloudFront distribution read the AutoPkg staging bucket
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  AutopkgDistribution:
+    Type: AWS::CloudFront::Distribution
+    Condition: StagingEnabled
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub '${NamePrefix} AutoPkg package staging for Fleet GitOps'
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: !Ref CloudFrontPriceClass
+        Origins:
+          - Id: staging-bucket
+            DomainName: !GetAtt AutopkgStagingBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt AutopkgOriginAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: staging-bucket
+          ViewerProtocolPolicy: https-only
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          Compress: false
+          # AWS managed policy "CachingOptimized". FleetImporter invalidates the path
+          # itself when it re-uploads a package under the same version.
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+      Tags:
+        - Key: project
+          Value: !Ref NamePrefix
+
+  AutopkgStagingBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: StagingEnabled
+    Properties:
+      Bucket: !Ref AutopkgStagingBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowThisCloudFrontDistributionOnly
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${AutopkgStagingBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                'AWS:SourceArn': !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${AutopkgDistribution}'
+          - Sid: DenyPlainHttp
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt AutopkgStagingBucket.Arn
+              - !Sub '${AutopkgStagingBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  AutopkgUser:
+    Type: AWS::IAM::User
+    Condition: StagingEnabled
+    Properties:
+      UserName: !Sub '${NamePrefix}-autopkg-${AWS::Region}'
+      Policies:
+        - PolicyName: autopkg-fleetimporter-gitops
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # fleet-recipes asks for HeadObject, PutObject, GetObject, ListObjectsV2 and
+              # DeleteObject. In IAM, HeadObject is covered by s3:GetObject and
+              # ListObjectsV2 by s3:ListBucket.
+              - Sid: BucketLevel
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource: !GetAtt AutopkgStagingBucket.Arn
+              - Sid: ObjectLevel
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:DeleteObject
+                  - s3:AbortMultipartUpload
+                  - s3:ListMultipartUploadParts
+                Resource: !Sub '${AutopkgStagingBucket.Arn}/*'
+              # ListDistributions cannot be limited to one distribution in IAM.
+              - Sid: FindTheDistribution
+                Effect: Allow
+                Action: cloudfront:ListDistributions
+                Resource: '*'
+              - Sid: InvalidateReuploadedPackages
+                Effect: Allow
+                Action:
+                  - cloudfront:CreateInvalidation
+                  - cloudfront:GetInvalidation
+                Resource: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${AutopkgDistribution}'
+
+Outputs:
+  Region:
+    Description: Region of both buckets. Use it for FLEET_S3_SOFTWARE_INSTALLERS_REGION and AWS_DEFAULT_REGION.
+    Value: !Ref AWS::Region
+  FleetServerBucketName:
+    Condition: ServerBucketEnabled
+    Description: Value for FLEET_S3_SOFTWARE_INSTALLERS_BUCKET
+    Value: !Ref FleetServerBucket
+  FleetServerUserName:
+    Condition: ServerBucketEnabled
+    Description: IAM user whose access key goes into the Fleet server .env
+    Value: !Ref FleetServerUser
+  AutopkgBucketName:
+    Condition: StagingEnabled
+    Description: Value for the AutoPkg preference AWS_S3_BUCKET
+    Value: !Ref AutopkgStagingBucket
+  AutopkgCloudFrontDomain:
+    Condition: StagingEnabled
+    Description: Value for the AutoPkg preference AWS_CLOUDFRONT_DOMAIN
+    Value: !GetAtt AutopkgDistribution.DomainName
+  AutopkgCloudFrontDistributionId:
+    Condition: StagingEnabled
+    Description: CloudFront distribution ID
+    Value: !Ref AutopkgDistribution
+  AutopkgUserName:
+    Condition: StagingEnabled
+    Description: IAM user whose access key goes into the AutoPkg preferences
+    Value: !Ref AutopkgUser
