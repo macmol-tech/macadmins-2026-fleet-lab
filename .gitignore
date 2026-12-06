@@ -1,0 +1,14 @@
+# What the scripts write while they run stays on your Mac. These files carry
+# your hostname, your tunnel ID and your AWS account number.
+logs/
+cloudflared/
+
+# Backups the scripts keep next to the files they change
+*.bak-*
+
+# Never commit secrets
+.env
+*.pem
+*.key
+
+.DS_Store
