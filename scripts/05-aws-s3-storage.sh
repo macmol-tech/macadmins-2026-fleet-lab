@@ -42,6 +42,7 @@
 
 set -euo pipefail
 
+originalArgs=("$@")
 labDir="${FLEET_LAB_DIR:-$HOME/fleet-lab}"
 stackName="${STACK_NAME:-}"
 stackNameSource="STACK_NAME"
@@ -399,6 +400,65 @@ detail "AutoPkg bucket:      ${stagingBucket:-none}"
 detail "CloudFront domain:   ${stagingDomain:-none}"
 detail "State written to $stateFile"
 
+# ------------------------------------------------------------ IAM users ---
+# CloudFormation takes what it created to be still there. An IAM user that was
+# deleted in the console leaves the stack "complete" and broken, and applying
+# the template again changes nothing.
+userIsMissing() {
+  local awsAnswer
+  awsAnswer="$(awsCmd iam get-user --user-name "$1" 2>&1)" && return 1
+  grep -q 'NoSuchEntity' <<< "$awsAnswer"
+}
+
+usableName() {
+  [[ -n "$1" && "$1" != "None" && "$1" != "none" ]]
+}
+
+# Deletes the stack and both buckets so that the stack can be created again.
+# The buckets have fixed names and outlive the stack, so they have to go too.
+rebuildStack() {
+  local userName keyId bucketName
+  for userName in "$serverUser" "$stagingUser"; do
+    usableName "$userName" || continue
+    for keyId in $(awsCmd iam list-access-keys --user-name "$userName" --query 'AccessKeyMetadata[].AccessKeyId' --output text 2>/dev/null || true); do
+      [[ "$keyId" == "None" ]] || awsCmd iam delete-access-key --user-name "$userName" --access-key-id "$keyId" >> "$logFile" 2>&1 || true
+    done
+  done
+  say "Deleting stack '$stackName'. CloudFront makes this take several minutes."
+  awsCmd cloudformation delete-stack --stack-name "$stackName" >> "$logFile" 2>&1 \
+    || die "AWS would not delete the stack '$stackName'. The reason is in $logFile."
+  awsCmd cloudformation wait stack-delete-complete --stack-name "$stackName" >> "$logFile" 2>&1 \
+    || die "The stack '$stackName' did not finish deleting. Look at its Events tab in the CloudFormation console ($awsRegion), then re-run."
+  for bucketName in "$serverBucket" "$stagingBucket"; do
+    usableName "$bucketName" || continue
+    if awsCmd s3api head-bucket --bucket "$bucketName" >/dev/null 2>&1; then
+      awsCmd s3 rb "s3://$bucketName" --force >> "$logFile" 2>&1 \
+        || die "Could not delete bucket $bucketName. The reason is in $logFile."
+      detail "Bucket $bucketName emptied and deleted"
+    fi
+  done
+  ok "Stack '$stackName' and its buckets are gone"
+}
+
+missingUsers=""
+for userName in "$serverUser" "$stagingUser"; do
+  usableName "$userName" || continue
+  if userIsMissing "$userName"; then missingUsers="$missingUsers $userName"; fi
+done
+if [[ -n "$missingUsers" ]]; then
+  warn "The stack '$stackName' lists an IAM user that AWS no longer has:$missingUsers"
+  detail "The user was deleted outside CloudFormation, and the stack cannot put it back by itself."
+  detail "Rebuilding fixes it: the stack and both buckets are deleted, with every installer in them,"
+  detail "and this script then creates all of it again."
+  answer=""
+  read -r -p "Rebuild stack '$stackName' now? [y/N] " answer || true
+  writeDisplayLog "    Rebuild the stack? Answer: ${answer:-none}"
+  [[ "$answer" =~ ^[Yy]$ ]] || die "The stack was left as it is. It cannot serve this lab until its IAM users exist again."
+  rebuildStack
+  say "Starting over to create the stack again"
+  exec "$0" ${originalArgs[@]+"${originalArgs[@]}"}
+fi
+
 # ----------------------------------------------------------- access key ---
 say "Access key for the Fleet server"
 envChanged=no
@@ -413,7 +473,22 @@ if [[ -n "$existingKeyId" && -n "$(envValue FLEET_S3_SOFTWARE_INSTALLERS_SECRET_
   ok "The key in .env (ending ${existingKeyId: -4}) is active. Keeping it."
 else
   if [[ "$allKeyCount" -ge 2 ]]; then
-    die "IAM user $serverUser already has two access keys, the AWS maximum. Delete one in the IAM console (Users > $serverUser > Security credentials), then re-run."
+    # Two keys is the AWS maximum, and this lab's .env holds neither of them as
+    # an active key. They are left over from earlier builds.
+    oldestKey="$(awsCmd iam list-access-keys --user-name "$serverUser" \
+      --query 'AccessKeyMetadata[].[CreateDate,AccessKeyId]' --output text 2>/dev/null | sort | head -1 || true)"
+    oldestKeyId="$(awk '{print $2}' <<< "$oldestKey")"
+    [[ -n "$oldestKeyId" ]] || die "IAM user $serverUser already has two access keys, the AWS maximum. Delete one in the IAM console (Users > $serverUser > Security credentials), then re-run."
+    warn "IAM user $serverUser already has two access keys, the AWS maximum, and this lab's .env uses neither."
+    detail "They are left over from earlier builds of a lab on this stack. One has to go before a new key can be created."
+    detail "If a lab on another Mac uses this stack, it may be running on one of them."
+    answer=""
+    read -r -p "Delete the older key (ending ${oldestKeyId: -4}, created $(awk '{print $1}' <<< "$oldestKey"))? [y/N] " answer || true
+    writeDisplayLog "    Delete the older access key? Answer: ${answer:-none}"
+    [[ "$answer" =~ ^[Yy]$ ]] || die "No key was deleted. Delete one in the IAM console (Users > $serverUser > Security credentials), then re-run."
+    awsCmd iam delete-access-key --user-name "$serverUser" --access-key-id "$oldestKeyId" >> "$logFile" 2>&1 \
+      || die "Could not delete access key ending ${oldestKeyId: -4}. The reason is in $logFile."
+    ok "Deleted the access key ending ${oldestKeyId: -4}"
   fi
   cp "$labDir/.env" "$labDir/.env.bak-$timeStamp"
   chmod 600 "$labDir/.env.bak-$timeStamp"

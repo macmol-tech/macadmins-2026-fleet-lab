@@ -558,6 +558,27 @@ if [[ "$removeAws" == "yes" ]]; then
   fi
 fi
 
+# With --aws the lab's own key goes together with the stack. If the stack was
+# left in place after all (the stack name was not typed, or AWS said no), the
+# key is still there and nothing on this Mac remembers it. Two such leftovers
+# and script 05 cannot create a key for the next lab.
+if [[ -n "$labKeyId" && "$removeAws" == "yes" && "$awsRemoved" == "no" ]]; then
+  say "S3 access key of this lab"
+  if ensureAwsSession; then
+    if [[ -z "$labKeyUser" ]]; then
+      labKeyUser="$(awsCmd iam get-access-key-last-used --access-key-id "$labKeyId" --query UserName --output text 2>/dev/null || true)"
+    fi
+    if [[ -n "$labKeyUser" && "$labKeyUser" != "None" ]]; then
+      deleteAccessKey "$labKeyUser" "$labKeyId"
+    else
+      warn "Could not find the IAM user of access key $labKeyId, so the key stays active."
+    fi
+  else
+    warn "No AWS session, so access key $labKeyId stays active. Delete it later with:"
+    detail "aws iam delete-access-key --user-name ${labKeyUser:-USER_NAME} --access-key-id $labKeyId"
+  fi
+fi
+
 # ------------------------------------------------------------------- tools ---
 if [[ "$removeTools" == "yes" ]]; then
   say "Installed tools"

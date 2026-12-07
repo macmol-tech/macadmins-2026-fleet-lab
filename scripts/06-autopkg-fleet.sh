@@ -95,6 +95,8 @@ displayLog="$logFile"
 # shellcheck source=lib/settings.sh
 source "$projectDir/scripts/lib/settings.sh"
 loadLabSettings
+# shellcheck source=lib/github.sh
+source "$projectDir/scripts/lib/github.sh"
 [[ -n "$publicHostname" ]] || die "This lab has no public hostname yet. Run 02-cloudflare-tunnel.sh first."
 fleetUrl="https://$publicHostname"
 
@@ -208,6 +210,18 @@ if ! command -v autopkg >/dev/null 2>&1; then
   fi
   pkgUrl="$(curl -fsSL --max-time 30 "$releaseApi" 2>/dev/null \
     | grep -o '"browser_download_url": *"[^"]*\.pkg"' | head -1 | cut -d'"' -f4 || true)"
+  # The GitHub API answers 403 once an address has used up its anonymous
+  # requests. The release page lists the same installer without that limit.
+  if [[ -z "$pkgUrl" ]]; then
+    if [[ "$autopkgWanted" == "latest" ]]; then
+      autopkgTag="$(latestReleaseTag autopkg/autopkg)"
+    else
+      autopkgTag="v$autopkgWanted"
+    fi
+    if [[ -n "$autopkgTag" ]]; then
+      pkgUrl="$(releasePkgUrl autopkg/autopkg "$autopkgTag")"
+    fi
+  fi
   case "$pkgUrl" in
     https://github.com/autopkg/autopkg/releases/download/*) ;;
     *) die "AutoPkg is not installed, and its $autopkgWanted installer could not be found on GitHub. Download it from $releasesPage, install it, then re-run." ;;
