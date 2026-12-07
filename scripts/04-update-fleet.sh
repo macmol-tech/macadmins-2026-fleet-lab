@@ -52,6 +52,8 @@ displayLog="$logFile"
 # shellcheck source=lib/settings.sh
 source "$projectDir/scripts/lib/settings.sh"
 loadLabSettings
+# shellcheck source=lib/github.sh
+source "$projectDir/scripts/lib/github.sh"
 
 envValue() {
   grep -E "^$1=" "$labDir/.env" | head -1 | cut -d= -f2- || true
@@ -83,6 +85,11 @@ fleetImage="${fleetImage:-fleetdm/fleet:latest}"
 currentVersion="$(runningVersion)"
 latestVersion="$(curl -fsSL --max-time 15 "$releaseApi" 2>/dev/null \
   | grep -oE '"tag_name": *"[^"]*"' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+# The GitHub API answers 403 once an address has used up its anonymous requests.
+# The release page says the same thing without that limit.
+if [[ -z "$latestVersion" ]]; then
+  latestVersion="$(latestReleaseTag fleetdm/fleet | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+fi
 
 detail "Running version: ${currentVersion:-unknown}"
 detail "Latest release:  ${latestVersion:-lookup failed}"
@@ -93,6 +100,8 @@ if [[ "$checkOnly" == "yes" ]]; then
     ok "Fleet is up to date."
   elif [[ -n "$latestVersion" ]]; then
     say "An update is available: $currentVersion -> $latestVersion"
+  else
+    warn "Could not read the latest release from GitHub, so this check cannot say whether an update exists."
   fi
   exit 0
 fi

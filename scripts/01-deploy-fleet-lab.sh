@@ -20,7 +20,8 @@
 #      If you answer no, the lab's own fleetlab.sh stays exactly as it was.
 #   4. Puts the new fleetlab.sh in place and moves the old fleetlab.sh, .env and
 #      certs/ into ~/fleet-lab/_backup-<timestamp>/ (nothing is deleted)
-#   5. Runs "fleetlab.sh setup" (asks for your admin password)
+#   5. Installs Apple container from its GitHub release page if it is missing
+#      (asks first), then runs "fleetlab.sh setup" (asks for your admin password)
 #   6. Runs "fleetlab.sh up" and waits for Fleet
 #   7. Installs fleetctl through npm, in the version the Fleet server runs
 #      (a failure here is reported and does not stop the script)
@@ -56,6 +57,8 @@ mkdir -p "$logDir"
 # shellcheck source=lib/display.sh
 source "$projectDir/scripts/lib/display.sh"
 displayLog="$rawLog"
+# shellcheck source=lib/github.sh
+source "$projectDir/scripts/lib/github.sh"
 
 # Record a command's terminal session without breaking its interactive prompts.
 runRecorded() {
@@ -67,7 +70,9 @@ runRecorded() {
 finishLog() {
   # A downloaded fleetlab.sh that was never put in place (reset cancelled or failed).
   if [[ -n "$newFleetlab" ]]; then rm -f "$labDir/$newFleetlab"; fi
-  sed -e $'s/\x1b\\[[0-9;?]*[A-Za-z]//g' -e $'s/\r//g' "$rawLog" > "$logFile" || true
+  # A progress line redraws itself with carriage returns. Keep only what was
+  # left on screen, or one download fills the log with megabytes of spinner frames.
+  sed -e $'s/\x1b\\[[0-9;?]*[A-Za-z]//g' -e $'s/\r*$//' -e $'s/.*\r//' "$rawLog" > "$logFile" || true
   rm -f "$rawLog"
   printf '    Log written to %s\n' "$logFile"
 }
@@ -115,6 +120,43 @@ installFleetctl() {
     say "Version $wantedVersion is not on npm. Installing the latest fleetctl"
     npm install -g fleetctl 2>&1 | tee -a "$rawLog" || return 1
   fi
+}
+
+# Installs Apple container when it is missing. fleetlab.sh setup can do this
+# too, but it finds the installer through the GitHub API, which answers 403
+# once an address has used up its 60 anonymous requests an hour. This reads the
+# release page instead. If the installer cannot be found here either, the
+# script goes on and fleetlab.sh setup has its try.
+installAppleContainer() {
+  local containerTag pkgUrl="" pkgName downloadDir answer=""
+  containerTag="$(latestReleaseTag apple/container)"
+  if [[ -n "$containerTag" ]]; then
+    pkgUrl="$(releasePkgUrl apple/container "$containerTag" 'signed\.pkg$')"
+  fi
+  case "$pkgUrl" in
+    https://github.com/apple/container/releases/download/*) ;;
+    *) warn "Could not find the Apple container installer on its release page. fleetlab.sh setup tries next."
+       return 0 ;;
+  esac
+  pkgName="$(basename "$pkgUrl")"
+  detail "Installer: $pkgUrl"
+  read -r -p "Download $pkgName and install it (asks for your admin password)? [y/N] " answer || true
+  writeDisplayLog "    Install Apple container? Answer: ${answer:-none}"
+  [[ "$answer" =~ ^[Yy]$ ]] || die "Install Apple container from https://github.com/apple/container/releases, then re-run."
+  downloadDir="$(mktemp -d)"
+  curl -fL --max-time 600 "$pkgUrl" -o "$downloadDir/$pkgName" \
+    || die "Could not download $pkgUrl. Download it in the browser, install it, then re-run."
+  detail "$pkgName sha256: $(shasum -a 256 "$downloadDir/$pkgName" | awk '{print $1}')"
+  sudo installer -pkg "$downloadDir/$pkgName" -target / 2>&1 | tee -a "$rawLog" \
+    || die "The Apple container installer did not finish. See the lines above. The package is in $downloadDir."
+  rm -f "$downloadDir/$pkgName"
+  rmdir "$downloadDir" 2>/dev/null || true
+  hash -r
+  if ! command -v container >/dev/null 2>&1 && [[ -x /usr/local/bin/container ]]; then
+    PATH="$PATH:/usr/local/bin"
+  fi
+  command -v container >/dev/null 2>&1 || die "The installer ran, but 'container' is still not found. Open a new Terminal window and re-run."
+  ok "Apple container installed: $(container --version 2>/dev/null | head -1)"
 }
 
 # ------------------------------------------------------------- preflight ---
@@ -211,6 +253,12 @@ else
     ok "Moved to $labDir/_backup-$timeStamp (delete it yourself when no longer needed)"
   else
     detail "No earlier .env or certs found"
+  fi
+
+  # ------------------------------------------------------ Apple container ---
+  if ! command -v container >/dev/null 2>&1; then
+    say "Apple container is not installed"
+    installAppleContainer
   fi
 
   # ---------------------------------------------------------------- setup ---
