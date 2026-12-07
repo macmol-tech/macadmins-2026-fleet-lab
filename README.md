@@ -6,14 +6,14 @@
 [![Architecture](https://img.shields.io/badge/arch-Apple%20silicon-blue)](#)
 [![Fleet](https://img.shields.io/badge/Fleet-4.96-blueviolet)](https://fleetdm.com)
 [![Shell](https://img.shields.io/badge/shell-bash-green)](#)
-[![Guide](https://img.shields.io/badge/guide-macmol.tech-red)](https://macmol.tech/blog/fleet-lab-from-zero/)
+[![Guide](https://img.shields.io/badge/guide-macmol.tech-red)](https://macmol.tech/blog/en/fleet-lab-from-zero/)
 
 **Seven scripts that build a [Fleet](https://fleetdm.com) lab on an Apple silicon Mac and take it off again: Fleet in Apple container, a Cloudflare Tunnel in front of it, S3 storage for software installers, and AutoPkg that opens pull requests in a GitOps repository.**
 
 The full walkthrough, with screenshots, the real output and the things that went wrong, is on the blog:
 
-- English: [A Fleet lab from zero: one clone, seven scripts](https://macmol.tech/blog/fleet-lab-from-zero/)
-- Polski: [Lab Fleeta od zera: jeden clone, siedem skryptów](https://macmol.tech/pl/blog/fleet-lab-from-zero/)
+- English: [A Fleet lab from zero: one clone, seven scripts](https://macmol.tech/blog/en/fleet-lab-from-zero/)
+- Polski: [Lab Fleeta od zera: jeden clone, siedem skryptów](https://macmol.tech/blog/pl/fleet-lab-from-zero/)
 
 This README is the short version.
 
@@ -50,7 +50,7 @@ scripts/03-verify.sh
 
 Script 02 asks once for the lab's public hostname, for example `fleet.example.com`. After script 03, open that address, create the admin account and keep the public address as the Fleet URL. The lab itself lives in `~/fleet-lab`, outside this folder.
 
-The remaining steps need a few minutes in Fleet, at Apple and on GitHub between the scripts. The [guide](https://macmol.tech/blog/fleet-lab-from-zero/) has them in order:
+The remaining steps need a few minutes in Fleet, at Apple and on GitHub between the scripts. The [guide](https://macmol.tech/blog/en/fleet-lab-from-zero/) has them in order:
 
 1. Put the licence key into `~/fleet-lab/.env` as `FLEET_LICENSE_KEY`.
 2. Create two API-only users with `fleetctl`: `autopkg` (maintainer) and `gitops` (gitops).
