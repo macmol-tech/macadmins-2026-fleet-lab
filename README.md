@@ -4,7 +4,7 @@
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](#)
 [![minOS](https://img.shields.io/badge/macOS-26.0%2B-success)](#)
 [![Architecture](https://img.shields.io/badge/arch-Apple%20silicon-blue)](#)
-[![Fleet](https://img.shields.io/badge/Fleet-4.96-blueviolet)](https://fleetdm.com)
+[![Fleet](https://img.shields.io/badge/Fleet-4.96%20%7C%205.0-blueviolet)](https://fleetdm.com)
 [![Shell](https://img.shields.io/badge/shell-bash-green)](#)
 [![Guide](https://img.shields.io/badge/guide-macmol.tech-red)](https://macmol.tech/blog/en/fleet-lab-from-zero/)
 
@@ -63,18 +63,30 @@ The remaining steps need a few minutes in Fleet, at Apple and on GitHub between 
 
 | Script | What it does | Options |
 |---|---|---|
-| `01-deploy-fleet-lab.sh` | Installs Apple container if needed and deploys Fleet with Fleet's `fleetlab.sh`. On a Mac that already has a lab it only updates it | `--reset` wipes the lab and deploys a clean one |
+| `01-deploy-fleet-lab.sh` | Installs Apple container if needed and deploys Fleet with Fleet's `fleetlab.sh`. On a Mac that already has a lab it only updates it | `--major` crosses a major release, `--reset` wipes the lab and deploys a clean one |
 | `02-cloudflare-tunnel.sh` | Creates the tunnel, its config, the DNS record and a launch agent, then waits for the public address | `--hostname NAME`, `--overwrite-dns` |
 | `03-verify.sh` | Eight checks from the inside and the outside. Changes nothing | none |
-| `04-update-fleet.sh` | Dumps the database, then updates Fleet | `--check`, `--force`, `--pin` |
+| `04-update-fleet.sh` | Dumps the database, then updates Fleet within its major line | `--check`, `--force`, `--pin`, `--major` |
 | `05-aws-s3-storage.sh` | Deploys the CloudFormation stack in `aws/`, connects Fleet to its bucket and recreates the container | `--check`, `--region NAME`, `--profile NAME`, `--no-staging` |
-| `06-autopkg-fleet.sh` | Sets up AutoPkg with FleetImporter and checks the GitOps repository | `--gitops`, `--repo-url URL`, `--check`, `--team-id N`, `--all-parents`, `--new-tokens`, `--profile NAME` |
+| `06-autopkg-fleet.sh` | Sets up AutoPkg with FleetImporter and checks the GitOps repository | `--gitops`, `--repo-url URL`, `--check`, `--fleet-id N`, `--all-parents`, `--new-tokens`, `--profile NAME` |
 | `99-remove-lab.sh` | Takes the lab off this Mac | `--check`, `--aws`, `--tools`, `--all`, `--region NAME`, `--profile NAME` |
 
 Every script is safe to run again, writes a log to `logs/` and explains its options in the comment at its top. `scripts/lib/` holds what they share, `tools/patchFleetlabS3.py` is used by script 05, and `examples/` shows a finished tunnel config.
 
 > [!IMPORTANT]
 > Pass `--gitops` every time you run script 06 in GitOps mode. Without it the script sets the recipe override back to direct mode.
+
+## Fleet 5
+
+Fleet 5 is a major release. It renames teams to fleets across the REST API, the GitOps YAML and `fleetctl`, and the image tag `latest` now points at it. Fleet's [upgrade guide](https://fleetdm.com/guides/upgrade-to-fleet-5) lists every change. What that means for this lab:
+
+- **A new lab** starts on Fleet 5. Nothing to do.
+- **A lab on Fleet 4** stays on Fleet 4 until you say otherwise. Scripts 01 and 04 update it to the newest Fleet 4 release and pin `FLEET_IMAGE` there, so that neither `./fleetlab.sh update` nor script 05 pulls Fleet 5 by accident.
+- **To upgrade**, read the guide, then run `scripts/04-update-fleet.sh --major` (or `01 --major`). The script goes to the newest Fleet 4 first, then to Fleet 5, with a database dump before each step, and asks once before it starts. Run script 01 afterwards so that `fleetctl` matches the server: `fleetctl` 4 does not work against Fleet 5.
+- **GitOps repository**: rename the Fleet 4 keys before you upgrade (`team_settings` to `settings`, `macos_settings` to `apple_settings`, `custom_settings` to `configuration_profiles`, `macos_setup` to `setup_experience`, `no-team.yml` to `unassigned.yml`) and move the workflow to `fleetctl` 5. Script 06 checks the fleet file for the old names.
+- **AutoPkg, direct mode**: at the time of writing, FleetImporter in fleet-recipes still sends `team_id`, which Fleet 5 refuses. Script 06 detects this and points you to GitOps mode, which does not go through the Fleet API and keeps working.
+
+Going back to Fleet 4 means restoring the dump from `~/fleet-lab/backups/`. Fleet 4 cannot read the settings Fleet 5 renames.
 
 ## Settings
 
@@ -109,7 +121,7 @@ scripts/99-remove-lab.sh
 
 ## Limitations
 
-- Tested on one MacBook Pro and one Mac Studio, macOS 27, Fleet 4.94 to 4.96. Other setups may behave differently.
+- Tested on one MacBook Pro and one Mac Studio, macOS 27, Fleet 4.94 to 4.96. The Fleet 5 upgrade path follows Fleet's guide and has not yet been run end to end on these Macs. Other setups may behave differently.
 - The Fleet image is built for Intel and runs under Rosetta.
 - In direct mode, uploads pass through Cloudflare, and its Free plan cuts request bodies over 100 MB. Use `--gitops` for larger packages such as Google Chrome.
 - `99-remove-lab.sh` cannot delete the DNS record of the public hostname, because cloudflared has no command for that. Script 02 offers to replace it on the next build.
@@ -127,6 +139,10 @@ Run `scripts/03-verify.sh` first. The first line that starts with `error:` names
 | `forbidden` in a GitOps dry run | `FLEET_API_TOKEN` holds the token of a user without the gitops role |
 | GitOps apply fails with `could not download software package` | A package definition points at an address that no longer exists. A dry run does not catch this |
 | S3 settings are gone after `01 --reset` | Run script 05 again |
+| `fleetctl` stops with a version error | `fleetctl` and the server are on different major lines. Run script 01, which installs the matching one |
+| FleetImporter fails with `422` or `410` in direct mode | The lab runs Fleet 5 and FleetImporter still uses the Fleet 4 API. Use `--gitops`, or update fleet-recipes once it supports Fleet 5 |
+| GitOps dry run fails with `unknown key` after the upgrade | The repository still has Fleet 4 key names. See the Fleet 5 section above |
+| Script 04 says "This run stays on Fleet 4" | A new major release is out. Read the Fleet 5 section, then use `--major` |
 
 Each script's log in `logs/` has the full output of its last runs.
 

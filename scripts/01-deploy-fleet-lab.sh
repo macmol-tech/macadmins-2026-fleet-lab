@@ -10,7 +10,9 @@
 #   1. Preflight checks (Apple silicon, macOS 26+)
 #   2. Keeps fleetlab.sh, .env and certs/ as they are
 #   3. Starts the lab if it is stopped
-#   4. Runs 04-update-fleet.sh (database dump, then update to the latest release)
+#   4. Runs 04-update-fleet.sh (database dump, then update). Without --major it
+#      stays on the running major line: a Fleet 4 lab goes to the newest Fleet 4
+#      and is pinned there. With --major it goes on to the latest release.
 #   5. Brings fleetctl to the server's version and rewrites logs/lab-state.txt
 #
 # When none exists, or with --reset, it deploys a clean lab:
@@ -23,13 +25,17 @@
 #   5. Installs Apple container from its GitHub release page if it is missing
 #      (asks first), then runs "fleetlab.sh setup" (asks for your admin password)
 #   6. Runs "fleetlab.sh up" and waits for Fleet
-#   7. Installs fleetctl through npm, in the version the Fleet server runs
-#      (a failure here is reported and does not stop the script)
+#   7. Installs fleetctl through npm, in the version the Fleet server runs, or
+#      the newest one of the same major line (fleetctl 4 does not work against
+#      Fleet 5). A failure here is reported and does not stop the script.
 #   8. Writes a secret-free state summary to <project>/logs/lab-state.txt
 #
 # Usage:
 #   scripts/01-deploy-fleet-lab.sh            upgrade an existing lab, or deploy a first one
+#   scripts/01-deploy-fleet-lab.sh --major    upgrade an existing lab across a major release (Fleet 4 to 5)
 #   scripts/01-deploy-fleet-lab.sh --reset    wipe the existing lab and deploy a clean one
+#
+# A clean lab starts on the latest Fleet release, which is Fleet 5 or later.
 
 set -euo pipefail
 
@@ -42,12 +48,14 @@ logFile="$logDir/01-deploy-$timeStamp.log"
 stateFile="$logDir/lab-state.txt"
 scriptUrl="https://raw.githubusercontent.com/fleetdm/fleet/refs/heads/main/docs/solutions/apple-container/fleetlab.sh"
 resetLab=no
+allowMajor=no
 newFleetlab=""
 
 for arg in "$@"; do
   case "$arg" in
     --reset) resetLab=yes ;;
-    *) echo "Unknown option: $arg (use --reset to wipe the lab and deploy a clean one)"; exit 2 ;;
+    --major) allowMajor=yes ;;
+    *) echo "Unknown option: $arg (use --major to cross a major release, --reset to wipe the lab and deploy a clean one)"; exit 2 ;;
   esac
 done
 
@@ -98,10 +106,13 @@ fleetctlVersion() {
 }
 
 # Installs fleetctl through npm (the way the Fleet docs do it), pinned to the
-# server's version when that is known. Returns non-zero instead of exiting, so
-# a problem here cannot undo a lab that is already running.
+# server's version when that is known. fleetctl has to be of the server's major
+# line, so when the exact version is not on npm the newest one of that line is
+# installed, never plain "latest". Returns non-zero instead of exiting, so a
+# problem here cannot undo a lab that is already running.
 installFleetctl() {
   local wantedVersion="$1"
+  local wantedMajor="${wantedVersion%%.*}"
   local packageName="fleetctl"
   if ! command -v npm >/dev/null 2>&1; then
     if ! command -v brew >/dev/null 2>&1; then
@@ -117,8 +128,9 @@ installFleetctl() {
   detail "run: npm install -g $packageName"
   if ! npm install -g "$packageName" 2>&1 | tee -a "$rawLog"; then
     [[ -n "$wantedVersion" ]] || return 1
-    say "Version $wantedVersion is not on npm. Installing the latest fleetctl"
-    npm install -g fleetctl 2>&1 | tee -a "$rawLog" || return 1
+    say "Version $wantedVersion is not on npm. Installing the newest fleetctl $wantedMajor"
+    detail "run: npm install -g fleetctl@$wantedMajor"
+    npm install -g "fleetctl@$wantedMajor" 2>&1 | tee -a "$rawLog" || return 1
   fi
 }
 
@@ -210,7 +222,9 @@ if [[ "$deployMode" == "upgrade" ]]; then
   fi
 
   say "Updating Fleet with 04-update-fleet.sh"
-  "$projectDir/scripts/04-update-fleet.sh" || die "The update did not finish. The lab's data, .env and certs were left in place. See the newest 04-update log in $logDir"
+  updateOptions=()
+  if [[ "$allowMajor" == "yes" ]]; then updateOptions+=(--major); fi
+  "$projectDir/scripts/04-update-fleet.sh" ${updateOptions[@]+"${updateOptions[@]}"} || die "The update did not finish. The lab's data, .env and certs were left in place. See the newest 04-update log in $logDir"
 else
   # ------------------------------------------------------ fetch fleetlab.sh --
   # The new fleetlab.sh waits next to the current one until the reset has gone
@@ -276,6 +290,11 @@ serverVersion="$(container exec fleet /usr/bin/fleet version 2>/dev/null | grep 
 installedVersion="$(fleetctlVersion)"
 if [[ -n "$installedVersion" && "$installedVersion" == "$serverVersion" ]]; then
   ok "fleetctl $installedVersion is installed and matches the server"
+elif [[ -z "$serverVersion" && -n "$installedVersion" ]]; then
+  # Without the server's version, "latest" could be the wrong major line.
+  warn "The server's version could not be read. Keeping fleetctl $installedVersion; it has to be of the server's major line."
+elif [[ -z "$serverVersion" ]]; then
+  warn "The server's version could not be read, so fleetctl was not installed. Install the server's version by hand: npm install -g fleetctl@<version>"
 else
   if [[ -n "$installedVersion" ]]; then
     detail "fleetctl $installedVersion is installed, the server runs ${serverVersion:-an unknown version}"
@@ -285,7 +304,7 @@ else
   if installFleetctl "$serverVersion"; then
     ok "fleetctl now: $(fleetctlVersion)"
   else
-    warn "fleetctl was not installed. The lab is up; install it by hand: npm install -g fleetctl"
+    warn "fleetctl was not installed. The lab is up; install it by hand: npm install -g fleetctl@$serverVersion"
   fi
 fi
 

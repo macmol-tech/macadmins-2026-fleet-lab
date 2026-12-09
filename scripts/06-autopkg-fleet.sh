@@ -21,7 +21,8 @@
 #      creates an access key for the AutoPkg IAM user, asks for the GitHub token
 #   5. Creates a recipe override for a first recipe (Google Chrome)
 #   6. --gitops only: checks the GitOps repository (base branch, fleet file at the
-#      repository root, a usable packages list, token access to pull requests)
+#      repository root, a usable packages list, token access to pull requests,
+#      and on Fleet 5 the YAML keys that Fleet 5 renamed)
 #   7. Prints the command to run. It does not upload anything by itself.
 #
 # Lessons from the first real run (2026-11-18) that the checks now cover:
@@ -32,11 +33,18 @@
 #   - FleetImporter needs the Fleet GitOps files at the repository root, on an
 #     existing base branch, and "packages: []" instead of an empty "packages:".
 #
+# Fleet 5 (https://fleetdm.com/guides/upgrade-to-fleet-5) renamed teams to
+# fleets in the API. A FleetImporter that still sends team_id and calls the
+# /teams and /global/policies endpoints cannot upload in direct mode on Fleet 5.
+# The script reads the server's version and the FleetImporter in fleet-recipes
+# and says so before anything runs. GitOps mode does not call the Fleet API
+# from AutoPkg (it writes to S3 and opens a pull request), so it keeps working.
+#
 # Usage:
 #   scripts/06-autopkg-fleet.sh
 #   scripts/06-autopkg-fleet.sh --gitops --repo-url https://github.com/OWNER/REPO.git
 #   scripts/06-autopkg-fleet.sh --check          report only, change nothing
-#   scripts/06-autopkg-fleet.sh --team-id 3      fleet (team) ID for direct mode, default 0
+#   scripts/06-autopkg-fleet.sh --fleet-id 3     fleet ID for direct mode, default 0 (--team-id is the same)
 #   scripts/06-autopkg-fleet.sh --all-parents    add every parent recipe repository
 #   scripts/06-autopkg-fleet.sh --new-tokens     ask for the tokens again
 #   scripts/06-autopkg-fleet.sh --profile NAME   AWS CLI profile with admin rights (--gitops)
@@ -67,6 +75,9 @@ logFile="$logDir/06-autopkg-$timeStamp.log"
 checkOnly=no
 gitopsMode=no
 recipeRunFailed=no
+directModeBroken=no
+serverVersion=""
+serverMajor=""
 ghReady=no
 allParents=no
 newTokens=no
@@ -79,7 +90,7 @@ while [[ $# -gt 0 ]]; do
     --gitops)      gitopsMode=yes ;;
     --all-parents) allParents=yes ;;
     --new-tokens)  newTokens=yes ;;
-    --team-id)     shift; teamId="${1:?--team-id needs a number}" ;;
+    --fleet-id|--team-id) shift; teamId="${1:?--fleet-id needs a number}" ;;
     --repo-url)    shift; gitopsRepoUrl="${1:?--repo-url needs a value}" ;;
     --profile)     shift; awsProfile="${1:?--profile needs a value}" ;;
     *) echo "Unknown option: $1 (see the usage notes at the top of this script)"; exit 2 ;;
@@ -97,6 +108,8 @@ source "$projectDir/scripts/lib/settings.sh"
 loadLabSettings
 # shellcheck source=lib/github.sh
 source "$projectDir/scripts/lib/github.sh"
+# shellcheck source=lib/version.sh
+source "$projectDir/scripts/lib/version.sh"
 [[ -n "$publicHostname" ]] || die "This lab has no public hostname yet. Run 02-cloudflare-tunnel.sh first."
 fleetUrl="https://$publicHostname"
 
@@ -138,6 +151,32 @@ fleetApi() {
   local apiPath="$1"; shift
   printf 'header = "Authorization: Bearer %s"\n' "$(prefValue FLEET_API_TOKEN)" \
     | curl -s --max-time 15 -K - "$@" "$fleetUrl$apiPath" || true
+}
+
+# The Fleet server's version as the API reports it, empty if it cannot be read.
+fleetServerVersion() {
+  fleetApi /api/v1/fleet/version | grep -oE '"version": *"[0-9]+\.[0-9]+\.[0-9]+' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true
+}
+
+# True when the FleetImporter in fleet-recipes still talks to Fleet the Fleet 4
+# way: team_id in its upload form, or the /teams and /global/policies paths.
+fleetImporterUsesTeamApi() {
+  local processorFile="$repoDir/FleetImporter/FleetImporter.py"
+  [[ -f "$processorFile" ]] || return 1
+  grep -q -E 'write_field\("team_id"|/fleet/teams/|/fleet/global/policies' "$processorFile"
+}
+
+# The Fleet 4 key names that Fleet 5 no longer accepts, as found in a GitOps
+# YAML file. Prints "old -> new" lines, nothing when the file is clean.
+renamedYamlKeys() {
+  local keyPair oldKey
+  for keyPair in 'team_settings:settings' 'macos_settings:apple_settings' 'macos_setup:setup_experience' \
+                 'custom_settings:configuration_profiles' 'apple_business_manager:apple_business'; do
+    oldKey="${keyPair%%:*}"
+    if grep -q -E "^[[:space:]]*(-[[:space:]]+)?$oldKey:" <<< "$1"; then
+      printf '%s -> %s\n' "$oldKey" "${keyPair#*:}"
+    fi
+  done
 }
 
 # Call the GitHub API with the stored token without putting the token on a command line.
@@ -190,6 +229,12 @@ if [[ "$checkOnly" == "yes" ]]; then
   (ls "$overrideDir" 2>/dev/null || true) | sed 's/^/  /' | tee -a "$logFile"
   if prefIsSet FLEET_API_TOKEN; then
     detail "Fleet API with the stored token: HTTP $(fleetApi /api/v1/fleet/me -o /dev/null -w '%{http_code}')"
+    serverVersion="$(fleetServerVersion)"
+    detail "Fleet server version: ${serverVersion:-unknown}"
+    serverMajor="$(versionMajor "$serverVersion")"
+    if [[ -n "$serverMajor" ]] && (( serverMajor >= 5 )) && fleetImporterUsesTeamApi; then
+      detail "FleetImporter in fleet-recipes still uses the Fleet 4 API (team_id). Direct mode cannot upload to Fleet $serverMajor with it; GitOps mode can."
+    fi
   fi
   exit 0
 fi
@@ -272,7 +317,7 @@ fi
 say "Fleet settings"
 setPref FLEET_API_BASE "$fleetUrl"
 setPref FLEET_TEAM_ID "$teamId"
-detail "FLEET_API_BASE=$fleetUrl  FLEET_TEAM_ID=$teamId"
+detail "FLEET_API_BASE=$fleetUrl  FLEET_TEAM_ID=$teamId (FleetImporter's name for the fleet ID)"
 detail "The Fleet API token should belong to an API-only user with the maintainer role."
 detail "Create one with:  fleetctl user create --name autopkg --email autopkg@$publicHostname --api-only --global-role maintainer"
 askSecretPref FLEET_API_TOKEN "Fleet API token"
@@ -284,6 +329,25 @@ if prefIsSet FLEET_API_TOKEN; then
     detail "Fleet licence tier: ${licenseTier:-unknown}"
     if [[ "$licenseTier" == "free" ]]; then
       say "Note: custom packages are a Fleet Premium feature. Uploads will be refused until a licence or trial key is set in ~/fleet-lab/.env."
+    fi
+    serverVersion="$(fleetServerVersion)"
+    serverMajor="$(versionMajor "$serverVersion")"
+    detail "Fleet server version: ${serverVersion:-unknown}"
+    if [[ -n "$serverMajor" ]] && (( serverMajor >= 5 )); then
+      if fleetImporterUsesTeamApi; then
+        directModeBroken=yes
+        if [[ "$gitopsMode" == "yes" ]]; then
+          detail "FleetImporter in fleet-recipes still uses the Fleet 4 API (team_id). GitOps mode does not call the Fleet API, so this run is not affected."
+          detail "Its automatic_update policies in direct mode, and direct mode itself, will not work on Fleet $serverMajor until fleet-recipes is updated."
+        else
+          problem "FleetImporter in fleet-recipes still uses the Fleet 4 API: it sends team_id and calls /teams and /global/policies. Fleet $serverMajor answers those with 422 or 410, so direct mode cannot upload."
+          detail "Use GitOps mode, which does not go through the Fleet API: $0 --gitops --repo-url https://github.com/OWNER/REPO.git"
+          detail "Or check for a newer FleetImporter: autopkg repo-update fleet-recipes, then run this script again."
+          detail "The renamed endpoints and fields: $fleetUpgradeGuide"
+        fi
+      else
+        ok "FleetImporter in fleet-recipes no longer uses the Fleet 4 team API"
+      fi
     fi
   else
     problem "$fleetUrl/api/v1/fleet/me answered $tokenCode with this token. Re-run with --new-tokens to replace it."
@@ -470,6 +534,19 @@ if [[ "$gitopsMode" == "yes" ]]; then
       else
         ok "$teamYamlPath has a usable packages list"
       fi
+      # Fleet 5 refuses the key names Fleet 4 used. The workflow's dry run would
+      # say so too, but only after the pull request is open.
+      if [[ -n "$serverMajor" ]] && (( serverMajor >= 5 )); then
+        oldKeys="$(renamedYamlKeys "$teamYaml")"
+        if [[ -n "$oldKeys" ]]; then
+          problem "$teamYamlPath still has Fleet 4 key names. Fleet $serverMajor stops on them with an unknown key error. Rename:"
+          while IFS= read -r oldKeyLine; do detail "  $oldKeyLine"; done <<< "$oldKeys"
+          detail "The full list, with the files to rename (no-team.yml becomes unassigned.yml): $fleetUpgradeGuide"
+        else
+          ok "$teamYamlPath has none of the key names Fleet $serverMajor renamed"
+        fi
+        detail "The repository's workflow has to run fleetctl $serverMajor. fleetctl 4 stops with an error against Fleet $serverMajor."
+      fi
     else
       problem "$teamYamlPath answered $teamYamlCode on $baseBranch. FleetImporter stops with 'list indices must be integers or slices, not str' when the file is missing."
       detail "Check that the Fleet files sit at the repository root and not in a subfolder, or set FLEET_GITOPS_TEAM_YAML_PATH in the override."
@@ -535,7 +612,11 @@ fi
 # ------------------------------------------------------------------ run ---
 say "Ready"
 overrideName="$(basename "$overrideFile")"
-if [[ "$gitopsMode" != "yes" && "$recipeId" == "com.github.fleet.GoogleChrome" ]]; then
+if [[ "$gitopsMode" != "yes" && "$directModeBroken" == "yes" ]]; then
+  # Offering the run command here would hand over something that is known to fail.
+  warn "Direct mode is not offered: the FleetImporter on this Mac cannot upload to Fleet $serverMajor (see the error above)."
+  detail "GitOps mode works: $projectDir/scripts/06-autopkg-fleet.sh --gitops --repo-url https://github.com/OWNER/REPO.git"
+elif [[ "$gitopsMode" != "yes" && "$recipeId" == "com.github.fleet.GoogleChrome" ]]; then
   # Direct mode sends the whole package through the public address. Offering the
   # run command here would hand over something that is known to fail.
   warn "Direct mode cannot upload Google Chrome. Its package is about 360 MB, and uploads pass through Cloudflare, which cuts request bodies over 100 MB on the Free plan."
