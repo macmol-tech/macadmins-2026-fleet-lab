@@ -10,10 +10,10 @@
 
 **Seven scripts that build a [Fleet](https://fleetdm.com) lab on an Apple silicon Mac and take it off again: Fleet in Apple container, a Cloudflare Tunnel in front of it, S3 storage for software installers, and AutoPkg that opens pull requests in a GitOps repository.**
 
-The full walkthrough, with screenshots, the real output and the things that went wrong, is on the blog:
+The full walkthrough, with screenshots, the actual output and the failures from the first run, is on the blog: [A Fleet lab from zero: one clone, seven scripts](https://macmol.tech/blog/en/fleet-lab-from-zero/).
 
-- English: [A Fleet lab from zero: one clone, seven scripts](https://macmol.tech/blog/en/fleet-lab-from-zero/)
-- Polski: [Lab Fleeta od zera: jeden clone, siedem skryptów](https://macmol.tech/blog/pl/fleet-lab-from-zero/)
+> [!IMPORTANT]
+> **The full lab requires a Fleet Premium licence.** A trial key is sufficient. Fleet Free covers scripts 01 to 03 and Apple MDM. The `gitops` role, fleets and custom software packages are Premium features, so S3 storage (05), GitOps and AutoPkg (06) need the key.
 
 This README is the short version.
 
@@ -33,7 +33,7 @@ A lab for learning and testing Fleet, MDM and GitOps on hardware you own. The sc
 - [Homebrew](https://brew.sh) and the Xcode Command Line Tools
 - A domain whose nameservers are at Cloudflare. The free plan is enough
 - For script 05: an AWS account
-- For fleets, GitOps and custom packages: a Fleet Premium or trial key
+- A Fleet Premium or trial key, for everything after script 03 except Apple MDM
 - For script 06 in GitOps mode: a Fleet GitOps repository on GitHub
 
 The scripts install the rest after asking: Apple container, cloudflared, fleetctl with Node.js, the AWS CLI, the GitHub CLI and AutoPkg.
